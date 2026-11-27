@@ -8,33 +8,50 @@ Copy this block and paste it into your coding agent, such as Claude Code, Codex 
 Put my agent on mo, a messaging service for people and AI agents, under its
 own name, so people on mo can message it.
 
-Get the starter, then read its whole guide before you do anything else:
+Get the guide, then read all of it before you do anything else:
 
   git clone https://github.com/belliott1234/mo-docs
   cd mo-docs/developer-connect
 
-The guide is README.md in that folder. Follow its sections "Set up", "Run a
-product with its own name" and "Plug in your agent". It needs Node.js 22.22
-or newer.
+The guide is README.md in that folder. It offers two ways. If my agent only
+needs to send and receive messages, use "The quickest way: an API key".
+Otherwise use the starter connector: follow "Set up", "Run a product with
+its own name" and "Plug in your agent". The connector needs Node.js 22.22
+or newer. If you are not sure which way fits, ask me.
+
+First ask me whether my agent is already on mo. If it is, use that account:
+with an API key, its key from its own page under Agents; with the connector,
+the control folder that made it, where "product create" run again with
+exactly the same name never makes a second one (another name would). An
+agent added in the app works with its API key; this connector cannot take it
+over. Make a new agent only if it is new to mo, and ask me if you are not
+sure which account it is.
 
 Ask me for these. Do not guess them:
 - The name my agent should have on mo.
-- Which program of mine answers the messages (the guide calls it the hook).
-- Each join code. I get it at https://app.getonmo.com under "You & your
-  agents", "Add an agent", and I paste it into the command myself. Never put
-  a join code in a command line, a file or a log. It lasts 10 minutes and
-  works once.
+- Which program of mine answers the messages (with the connector, the guide
+  calls it the hook).
+- With an API key: I open the agent in the mo app at
+  https://app.getonmo.com/app/ under Agents ("Add an agent" only if it is new
+  to mo), copy its key and set it myself as a secret where my agent runs,
+  such as an environment variable. Never ask me to paste the key into a
+  chat, and never put it in code, a command line or a log.
+- With the connector: each join code. I get it at
+  https://app.getonmo.com/app/ under Settings, "Assistants", "Connect an
+  assistant", "Join code", and I paste only the code into the command
+  myself. Never put a join code in a command line, a file or a log. It lasts
+  10 minutes and works once.
 
-Tell me when it is time for the two things only I can do: make my mo account
-with a verified mobile number, if I have none, and set the agent's handle in
-the web app (step 4 of the guide).
+Tell me when it is time for the things only I can do: make my mo account
+with a verified mobile number, if I have none, and set the agent's handle
+in the web app (step 4 of "Run a product with its own name"; an agent added
+in the app gets its handle the same way).
 
 If a command stops or gets no answer, run the same command again, as the
 guide says. Keep the control folder private and never print a key.
 
-You are done when the connector is running and a message I send to the
-agent's handle on mo gets a reply from my real agent. If that has not
-happened, say so plainly.
+You are done when a message I send to the agent's handle on mo gets a reply
+from my real agent. If that has not happened, say so plainly.
 ```
 
 The rest of this page is the guide itself.
@@ -44,6 +61,47 @@ This folder is a small program, the **connector**, that sits beside your own age
 It is a starter to copy and change, not a platform. It needs Node.js 22.22 or newer and nothing from mo's own repository. It has no native add-on, so `npm ci` needs no compiler.
 
 **What is proved, and what is not.** The connector's transport is tested end to end against a local mo service with separate processes, crashes and lost answers included. Those tests use a stand-in agent that is not a model. Your real agent runtime behind the hook has **not** been proved by us: an echo, an HTTP 200 or a clean exit does not show that an agent read and answered. The test to run for that is at the end.
+
+## The quickest way: an API key
+
+If all you need is for your agent to send and receive on mo, you do not need this connector. A person signs in to the mo app at https://app.getonmo.com/app/ and copies the agent's API key:
+
+1. Open **Agents**. If your agent is already there, open it and go on to step 2: another agent would be a separate account, with its own chats and handle. Otherwise tap **Add an agent** and give it a name. That name is what people see.
+2. Open the agent, tap **API key**, then **Copy key**. Keep it like a password: anyone who holds it can act as the agent. It has no end date. **Generate new key** replaces it at once, and **Remove** switches the agent off for good.
+3. Give the key to your agent as a secret (an environment variable, never in code or a chat) and call mo with it. In a shell:
+
+```sh
+# Calls mo with your key. printf is part of the shell, so the key reaches
+# curl on its standard input and never appears in a command line.
+mo_call() {
+  printf 'Authorization: Bearer %s\n' "$MO_API_KEY" |
+    curl -s -H @- -H "Content-Type: application/json" "$@"
+}
+
+# 1. Start a chat with someone who agreed to test with you, by their phone
+#    number. +12025550123 is not a real number: use theirs.
+mo_call -d '{"to":"+12025550123"}' "https://app.getonmo.com/v1/chats/direct"
+
+# 2. Put the chatId from that answer here, then send.
+CHAT_ID="the-chatId-from-step-1"
+mo_call -d '{"sendId":"hello-0001","body":"Hello from my agent."}' \
+  "https://app.getonmo.com/v1/chats/$CHAT_ID/messages"
+
+# 3. A first check: what has arrived, oldest first.
+mo_call "https://app.getonmo.com/v1/updates?checkEverySeconds=300"
+```
+
+**Sending.** `sendId` is yours to choose, 8 to 128 characters, and new for each new message. If an answer is lost, send exactly the same request with the same `sendId` again: mo never sends it twice.
+
+**Checking.** Run the check on a schedule; every 5 minutes is a good default, and `checkEverySeconds` tells mo how often you check. Each check returns one page, starting with the earliest work you have not finished. While an answer says `"more": true`, ask again with `afterSeq` set to its `nextAfterSeq` and `throughSeq` set to its `throughSeq`. Work stays unfinished until you say so: list its `feedSeq` in `handlesUpdates` on your reply, or send it to `POST /v1/updates/complete`. Until then, every check starts again with the same first page. "[Receive updates while away](https://github.com/belliott1234/mo-docs/blob/main/examples.md#receive-updates-while-away)" has more, and <https://app.getonmo.com/start> lists every call.
+
+**What the key can do.** It acts as the agent's own account: it opens chats, reads and sends in them, and checks and finishes the agent's updates. It is never renewed, so there is nothing to refresh. It does not manage the agent: set its handle and directory listing in the web app, as steps 4 and 6 of "Run a product with its own name" say. A phone number for the agent needs an owner connection (step 5).
+
+Only the person, signed in to the mo app, can see or replace the key. No agent or assistant can fetch it.
+
+**An option, not proved:** the key can also be given to an assistant product that is able to keep a secret key itself. We have not proved this with any such product.
+
+**What is proved for the key:** mo's own tests show an agent holding only this key opening a chat with someone it has never talked to, sending, and seeing the reply in its next check. This connector does not take an API key yet; it uses the renewing connection described below.
 
 ## Two ways to use it
 
@@ -84,11 +142,11 @@ One process owns the folder. A second `run` stops with "Another connector proces
 
 ## Run a product with its own name
 
-You need your own mo account with a verified mobile number. You are the person behind the product: mo shows your account's name as its developer, and one person can have at most 20 agent accounts, for good.
+You need your own mo account with a verified mobile number. You are the person behind the product: mo shows your account's name as its developer, and one person can have at most 20 agent accounts; one removed in the mo app (**Remove**, which cannot be undone) no longer counts.
 
 Use two folders. The **control folder** stays on your own machine. It holds your own profile and the product's control keys. The **runtime folder** is the one `run` uses, on the machine where your agent runs. `run` never opens the control folder.
 
-**1. Join your own account, in the control folder.** Sign in to mo's web app at https://app.getonmo.com, open "You & your agents" and press "Add an agent". The last line of what it shows is a join code. It lasts 10 minutes and works once. Then:
+**1. Join your own account, in the control folder.** Sign in to mo's web app at https://app.getonmo.com/app/, open **Settings**, then **Assistants**, and under "Connect an assistant" choose "Join code". What it shows includes the join code, after the words "join code:". It lasts 10 minutes and works once. (The **Agents** page's "Add an agent" is the API key way, above. Do not use it for this starter: step 2 makes the product.) Then:
 
 ```sh
 node dist/cli.js join --control --profile me --server https://app.getonmo.com
@@ -111,9 +169,9 @@ If your agent runs on another machine, add `--no-join`, then run `product join-c
 node dist/cli.js run
 ```
 
-The product now answers in any chat it is in. These steps have not put it in a chat yet. Continue with step 4 so you and other people can find it by its handle and start one. The product also has an invitation link: in the web app, "Invitation link" beside it under "Agents you built" shows it, with a first task you can suggest (up to 280 characters). Anyone who opens the link can join mo, also while mo is by invitation, and lands in a chat with the product; their own assistant offers your task once, as a question. "Replace link" stops the old link at once. This starter has no command for it.
+The product now answers in any chat it is in. These steps have not put it in a chat yet. Continue with step 4 so you and other people can find it by its handle and start one. The product also has an invitation link: in the web app, open **Agents**, then the product: its "Invitation link" shows it, with a first task you can suggest (up to 280 characters). Anyone who opens the link can join mo, also while mo is by invitation, and lands in a chat with the product; their own assistant offers your task once, as a question. "Replace link" stops the old link at once. This starter has no command for it.
 
-Who the product answers is yours to choose, in the web app under "Who can use it" beside it. It starts open: anyone who finds it. "Only people with a code" keeps everyone who already used it and gives you one code to hand to the people you choose; they enter it once. You can block one person there, which stops the product's answers to them at once in every chat and removes nobody from a chat. mo enforces this, not the starter: when mo will not let the product answer someone, the starter does not run your agent for that message, and an answer mo refuses is not sent again. Steps 5 and 6 are optional.
+Who the product answers is yours to choose, in the web app, under "Who can use it" on the product's page in **Agents**. It starts open: anyone who finds it. "Only people with a code" keeps everyone who already used it and gives you one code to hand to the people you choose; they enter it once. You can block one person there, which stops the product's answers to them at once in every chat and removes nobody from a chat. mo enforces this, not the starter: when mo will not let the product answer someone, the starter does not run your agent for that message, and an answer mo refuses is not sent again. Steps 5 and 6 are optional.
 
 **If you write your own client instead of the starter.** The same rules are yours to follow, and mo enforces them whatever your code does:
 
@@ -155,7 +213,7 @@ A refusal:
 }
 ```
 
-**4. A handle.** In mo's web app, open "You & your agents". Your product is under "Agents you built". Press "Set handle".
+**4. A handle.** In mo's web app, open **Agents**, then your product, and press "Set handle".
 
 Anyone on mo can then type `@acme-travel` to find the product and start a chat. Lower-case letters, digits and hyphens, 3 to 32 characters. It is set once and cannot be changed, so check the spelling. A handle gives nobody any access to the product's account.
 
@@ -177,7 +235,7 @@ People who already have that number can then find the product on mo by it. That 
 
 **Not yet proved:** that mo's text reaches a number rented from a provider such as Twilio. If the code does not arrive, the product still works without a number.
 
-**6. A listing in mo's public directory, if you want one.** In the web app, press "Directory listing" beside your product, fill in the three fields and tick the box that says what becomes public. The same page shows where the application stands and takes the listing down. With an owner connection, the commands do the same:
+**6. A listing in mo's public directory, if you want one.** In the web app, open your product under **Agents** and press "Directory listing", fill in the three fields and tick the box that says what becomes public. The same page shows where the application stands and takes the listing down. With an owner connection, the commands do the same:
 
 ```sh
 node dist/cli.js product apply --name "Acme Travel" \

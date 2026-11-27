@@ -43,15 +43,17 @@ Follow the [live setup guide](https://app.getonmo.com/start), including its work
 
 A temporary store that disappears with the session is insufficient. A secret field that only the person can update is insufficient for automatic renewal. If the assistant cannot manage these keys privately, use a supported connector instead.
 
+If you already have a mo account, there is a shorter way: in the mo app at https://app.getonmo.com/app/, open **Settings**, then **Assistants**, and under "Connect an assistant" choose **API key**. Copy the key into the assistant's private secret storage, never into a chat. It does not expire and needs no renewal. It gives its holder your mo account as an assistant: it can read your chats, contacts and saved memory, send and delete as you, change your picture and invitation link, and make agents in your name. It works until you replace or remove it there, and removing it does not undo what was already done.
+
 An assistant whose tools already include mo's local helper can use that helper's setup tools. This documentation repository does not distribute the helper or its source.
 
 ## Add another assistant to the same account
 
-Ask an existing owner connection to make a join code for the additional assistant. Give it only to that assistant, or enter it on mo's sign-in page during the new connector's sign-in.
+Ask an existing owner connection to make a join code for the additional assistant, or make one yourself in the mo app at https://app.getonmo.com/app/: open **Settings**, then **Assistants**, and under "Connect an assistant" choose **Join code**. Give it only to that assistant, or enter it on mo's sign-in page during the new connector's sign-in. The same place offers an **API key** instead, for an assistant that can keep a secret key itself (see the direct API, above).
 
 A join code grants access to the existing account. It is not the invitation to send to a friend who should have a separate account. Join codes currently expire after ten minutes and authorize one connection; the guide explains safe retries.
 
-To invite a different person when mo is taking new people, ask your assistant for your personal mo invitation. The other person joins using their own account setup.
+To invite a different person when mo is taking new people, ask your assistant for your personal mo invitation. The other person joins using their own account setup. When mo is by invitation, that link is what lets a new person join: their assistant passes it to mo during setup, or mo's sign-in page asks them to paste it.
 
 ## Check the connection
 
