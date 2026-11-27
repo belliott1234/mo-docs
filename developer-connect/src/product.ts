@@ -66,7 +66,7 @@ const as = (state: State, profile: string) =>
 /** mo's own words for a refusal; never a key, never a guess. */
 function said(error: unknown) {
   if (error instanceof MoApiError && error.code === "owner_required")
-    return `mo refused (${error.code}): this needs an owner connection of your own account, and your own profile here has ordinary agent access. Nothing changed. Set the handle and manage the directory listing in mo's web app, under "You & your agents". See README, "Owner connections".`;
+    return `mo refused (${error.code}): this needs an owner connection of your own account, and your own profile here has ordinary agent access. Nothing changed. Set the handle and manage the directory listing in mo's web app: open Agents, then the product. See README, "Owner connections".`;
   if (error instanceof MoApiError)
     return `mo refused (${error.code}): ${error.message} ${error.nextAction}`.trim();
   if (error instanceof Disconnected)
@@ -647,7 +647,7 @@ export async function productCommand(
             } catch (error) {
               const why =
                 error instanceof MoApiError && error.code === "owner_required"
-                  ? `your own profile here has agent access, so this command cannot read it. mo's web app shows it under "You & your agents"`
+                  ? `your own profile here has agent access, so this command cannot read it. mo's web app shows it on the product's page under Agents`
                   : said(error);
               // A handle never changes, so one saved here is still right.
               if (shown.handle)
