@@ -14,6 +14,12 @@ export type Config = {
   publicUrl: string | null;
   /** The regular check. It is required even when mo calls: see the guide. */
   checkEverySeconds: number;
+  /**
+   * Keep a line open to mo, so a message arrives the moment mo has it.
+   * Where mo does not offer the stream the connector asks with a check that
+   * waits instead. The regular check goes on either way. Default true.
+   */
+  stream: boolean;
   agent: {
     /** An absolute path. Started directly, never through a shell. */
     command: string;
@@ -38,6 +44,7 @@ export const CONFIG_TEMPLATE: Config = {
   listen: { host: "127.0.0.1", port: 8787 },
   publicUrl: null,
   checkEverySeconds: 300,
+  stream: true,
   agent: {
     command: "/absolute/path/to/your/agent-hook",
     args: [],
@@ -85,6 +92,7 @@ export function loadConfig(directory: string): Config {
     fail("listen.port is not a port.");
   if (!(config.checkEverySeconds >= 60 && config.checkEverySeconds <= 3600))
     fail("checkEverySeconds must be 60 to 3600.");
+  if (typeof config.stream !== "boolean") fail("stream must be true or false.");
   if (!["skip", "hand_over"].includes(config.notForYourSide))
     fail('notForYourSide must be "skip" or "hand_over".');
   if (config.publicUrl !== null) {

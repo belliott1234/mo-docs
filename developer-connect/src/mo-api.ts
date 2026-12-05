@@ -25,6 +25,21 @@ export class MoUnreachable extends Error {}
 
 export const newSecret = () => randomBytes(32).toString("base64url");
 export const newKey = (): Key => ({ id: randomUUID(), secret: newSecret() });
+/**
+ * What a log, a saved note or a message to the operator may say of an error
+ * mo (or anything between here and mo) answered with: its code, and only if
+ * it looks like one of mo's codes. Never the answer's own words: a proxy can
+ * hand back the request's headers in them, the key included. A code is
+ * lower-case words joined by "_", and 40 characters at most, which no key's
+ * secret half fits in.
+ */
+export const safeCode = (code: unknown) =>
+  typeof code === "string" &&
+  /^[a-z][a-z0-9]*(_[a-z0-9]+)*$/.test(code) &&
+  code.length <= 40
+    ? code
+    : "error";
+
 export const accessToken = (key: Key) => `Bearer mo_a_${key.id}.${key.secret}`;
 export const renewalToken = (key: Key) =>
   `Renewal mo_n_${key.id}.${key.secret}`;
@@ -34,8 +49,12 @@ export type Session = {
   credential: {
     id: string;
     role: "owner" | "agent";
-    expiresAt: string;
+    label?: string;
+    /** Null only for an API key made in the mo app, which has no end date. */
+    expiresAt: string | null;
     connectionId: string;
+    keyType?: string;
+    renews?: false;
   };
   renewal: { id: string; expiresAt: string } | null;
 };
@@ -180,6 +199,7 @@ export class MoApi {
     path: string,
     authorization: string | undefined,
     body?: unknown,
+    limit: { ms: number; signal?: AbortSignal } = { ms: 30_000 },
   ): Promise<T> {
     let response: Response;
     let text: string;
@@ -193,7 +213,9 @@ export class MoApi {
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(30_000),
+        signal: limit.signal
+          ? AbortSignal.any([AbortSignal.timeout(limit.ms), limit.signal])
+          : AbortSignal.timeout(limit.ms),
       });
       text = await response.text();
     } catch {
@@ -323,6 +345,36 @@ export class MoApi {
     );
   }
 
+  // "Working on it" (src/working.ts has the set / refresh / clear loop).
+  // Not a send: it has no sendId, and a late repeat of a set would show you
+  // as working again, so never retry one after you replied or cleared.
+  setWorking(
+    token: string,
+    chatId: string,
+    input: { working?: boolean; forSeconds?: number } = {},
+  ) {
+    return this.call<
+      | { state: "working"; chatId: string; since: string; expiresAt: string }
+      | { state: "cleared"; chatId: string }
+    >("POST", `/v1/chats/${chatId}/working`, token, input);
+  }
+  /** Who is working in your chats: other accounts, and your own other keys. */
+  working(token: string, chatId?: string) {
+    return this.call<{
+      working: {
+        chatId: string;
+        accountId: string;
+        connectionId?: string;
+        since?: string;
+        expiresAt?: string;
+      }[];
+      version: string;
+      leaseSeconds: number;
+      more: boolean;
+      now: string;
+    }>("GET", `/v1/working${chatId ? `?chatId=${chatId}` : ""}`, token);
+  }
+
   // The directory listing. The developer's own key again. Nothing here gives
   // any access; an approved listing makes the entry public.
   applyAgentListing(
@@ -401,12 +453,70 @@ export class MoApi {
       afterSeq?: number;
       throughSeq?: number;
       checkEverySeconds?: number;
+      /** mo keeps the request open this long when it has nothing to give. */
+      waitSeconds?: number;
+      /** With waitSeconds: be told (409 wait_replaced) when a newer request takes over. */
+      tellReplaced?: boolean;
     },
+    signal?: AbortSignal,
   ) {
     const query = new URLSearchParams({ limit: "50", mode: "unfinished" });
     for (const [name, value] of Object.entries(input))
       if (value !== undefined) query.set(name, String(value));
-    return this.call<UpdatesPage>("GET", `/v1/updates?${query}`, token);
+    return this.call<UpdatesPage>(
+      "GET",
+      `/v1/updates?${query}`,
+      token,
+      undefined,
+      // A check that waits is answered up to `waitSeconds` later.
+      { ms: 30_000 + (input.waitSeconds ?? 0) * 1000, signal },
+    );
+  }
+  /**
+   * Opens the stream: GET /v1/updates/stream. mo keeps the position, so
+   * nothing is sent but the key. Returns the body to read events from. A
+   * refusal is thrown as the ordinary error it is (404: no stream here).
+   */
+  async openStream(token: string, signal: AbortSignal) {
+    let response: Response;
+    try {
+      response = await this.fetcher(
+        `${this.server}/v1/updates/stream?limit=50`,
+        {
+          redirect: "error",
+          headers: { accept: "text/event-stream", authorization: token },
+          signal,
+        },
+      );
+    } catch {
+      throw new MoUnreachable("mo did not answer.");
+    }
+    if (
+      response.status === 200 &&
+      response.body &&
+      /^text\/event-stream/.test(response.headers.get("content-type") ?? "")
+    )
+      return response.body;
+    let error: Record<string, unknown> | undefined;
+    try {
+      error = ((await response.json()) as { error?: Record<string, unknown> })
+        .error;
+    } catch {
+      // Below.
+    }
+    if (response.status === 200 || !error)
+      throw new MoUnreachable(
+        `mo's answer was not a stream (${response.status}).`,
+      );
+    throw new MoApiError(
+      response.status,
+      String(error.code ?? "unknown"),
+      String(error.message ?? "mo refused the request."),
+      String(error.nextAction ?? ""),
+      typeof error.retryAfterSeconds === "number"
+        ? error.retryAfterSeconds
+        : undefined,
+    );
   }
   completeUpdates(token: string, feedSeqs: number[]) {
     return this.call<{ state: "handled" }>(

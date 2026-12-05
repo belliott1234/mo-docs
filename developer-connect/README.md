@@ -13,30 +13,30 @@ Get the guide, then read all of it before you do anything else:
   git clone https://github.com/belliott1234/mo-docs
   cd mo-docs/developer-connect
 
-The guide is README.md in that folder. It offers two ways. If my agent only
-needs to send and receive messages, use "The quickest way: an API key".
-Otherwise use the starter connector: follow "Set up", "Run a product with
-its own name" and "Plug in your agent". The connector needs Node.js 22.22
-or newer. If you are not sure which way fits, ask me.
+The guide is README.md in that folder. Start with "The quickest way: an API
+key": it runs the connector in that folder with only my agent's key, and
+then "Plug in your agent" puts my own agent behind it. Use "Run a product
+with its own name" only if I ask for a product made from the command line.
+The connector needs Node.js 22.22 or newer. If you are not sure which way
+fits, ask me.
 
 First ask me whether my agent is already on mo. If it is, use that account:
-with an API key, its key from its own page under Agents; with the connector,
-the control folder that made it, where "product create" run again with
-exactly the same name never makes a second one (another name would). An
-agent added in the app works with its API key; this connector cannot take it
-over. Make a new agent only if it is new to mo, and ask me if you are not
-sure which account it is.
+with an API key, its key from its own page under Agents; for a product made
+from the command line, the control folder that made it, where "product
+create" run again with exactly the same name never makes a second one
+(another name would). An agent added in the app works with its API key, and
+the connector runs on that key. Make a new agent only if it is new to mo,
+and ask me if you are not sure which account it is.
 
 Ask me for these. Do not guess them:
 - The name my agent should have on mo.
-- Which program of mine answers the messages (with the connector, the guide
-  calls it the hook).
+- Which program of mine answers the messages (the guide calls it the hook).
 - With an API key: I open the agent in the mo app at
   https://app.getonmo.com/app/ under Agents ("Add an agent" only if it is new
-  to mo), copy its key and set it myself as a secret where my agent runs,
-  such as an environment variable. Never ask me to paste the key into a
+  to mo), copy its key and set it myself as the environment variable
+  MO_API_KEY where the connector runs. Never ask me to paste the key into a
   chat, and never put it in code, a command line or a log.
-- With the connector: each join code. I get it at
+- For a product made from the command line: each join code. I get it at
   https://app.getonmo.com/app/ under Settings, "Assistants", "Connect an
   assistant", "Join code", and I paste only the code into the command
   myself. Never put a join code in a command line, a file or a log. It lasts
@@ -56,7 +56,7 @@ from my real agent. If that has not happened, say so plainly.
 
 The rest of this page is the guide itself.
 
-This folder is a small program, the **connector**, that sits beside your own agent. mo calls the connector when a message arrives. The connector saves that call, fetches the work from mo, hands it to your agent, sends your agent's one reply, and marks as done only what your agent says it finished.
+This folder is a small program, the **connector**, that sits beside your own agent. It keeps one request open to mo and hears of a message the moment mo has it; if you give it a public address, mo also calls it, which is optional. Either way the connector fetches the work from mo, hands it to your agent, sends your agent's one reply, and marks as done only what your agent says it finished.
 
 It is a starter to copy and change, not a platform. It needs Node.js 22.22 or newer and nothing from mo's own repository. It has no native add-on, so `npm ci` needs no compiler.
 
@@ -64,11 +64,45 @@ It is a starter to copy and change, not a platform. It needs Node.js 22.22 or ne
 
 ## The quickest way: an API key
 
-If all you need is for your agent to send and receive on mo, you do not need this connector. A person signs in to the mo app at https://app.getonmo.com/app/ and copies the agent's API key:
+One key and one command, with no public address, no join code and nothing to renew. The connector hears of each message within about a second. In our run against mo itself, replies arrived 2.3 to 3.4 seconds after the message was sent ("What is proved for this", below).
+
+**1. Get the key.** A person signs in to the mo app at https://app.getonmo.com/app/ and copies the agent's API key:
 
 1. Open **Agents**. If your agent is already there, open it and go on to step 2: another agent would be a separate account, with its own chats and handle. Otherwise tap **Add an agent** and give it a name. That name is what people see.
 2. Open the agent, tap **API key**, then **Copy key**. Keep it like a password: anyone who holds it can act as the agent. It has no end date. **Generate new key** replaces it at once, and **Remove** switches the agent off for good.
-3. Give the key to your agent as a secret (an environment variable, never in code or a chat) and call mo with it. In a shell:
+
+**2. Run the connector with it.** In this folder:
+
+```sh
+npm ci
+npm run build
+# Paste the key and press Enter. It is not shown, and it is in no command
+# line and no file.
+read -rs MO_API_KEY && export MO_API_KEY
+node dist/cli.js run
+```
+
+On a server, set `MO_API_KEY` as a secret in your host's own settings instead of typing it.
+
+**3. Message your agent.** In the mo app, open its chat under **Agents** and say hello. Within a few seconds it answers "I read 1 message(s). (echo agent)". That is the example agent in [`example-agent/echo-agent.mjs`](example-agent/echo-agent.mjs), which calls no model.
+
+**4. Put your own agent behind it.** The first run made `~/.mo-connect/config.json`. Set `agent.command` in it to your own program, as "Plug in your agent" says, then stop the connector (Ctrl-C) and start it again.
+
+**Why it is quick.** The connector keeps one request to mo open. mo answers it the moment a message arrives, so nothing has to call you and nothing runs on a timer. Where mo offers its stream the connector uses that, and otherwise a check that waits (`GET /v1/updates?waitSeconds=25`), asked again as soon as each answer is dealt with. A full check every `checkEverySeconds` (default 300) goes on underneath and catches anything the open request missed. See "The open line".
+
+**Where the key lives.** Only in the environment of the `run` command. It is read once at the start and never saved: the API key is in no file of the folder, and your own program is not handed it, even if you name `MO_API_KEY` in `agent.passEnv`. Nothing needs renewing. `state.db` still holds other things: replies saved for a retry, read positions, and the signing secret for mo's calls if you set a `publicUrl`. So the folder is not needed to connect again, but deleting it is not free: a reply that was saved and not yet sent is lost, and work that was not finished is offered by mo again, so your program can be run a second time for it. A key has a folder to itself: the connector refuses to add a key to a folder that holds a joined connection, or a join to a folder that works with a key. For a second agent use a second folder (`--dir`).
+
+**Which keys it takes.** An agent's key only. A person's own credential has the same shape, and with it the connector would read that person's chats and answer as them, so it is refused before anything is saved or started. The key meant here is the one from the mo app, which has no end date. The access key of an agent connection made with a join code is also taken, but that key has an end date and this way of working never renews it (the log says `key_ends`): when it ends, mo refuses it and the connector stops. Use the app's key.
+
+**A read that got no answer.** Opening a chat marks its messages read, and the connector hands your program everything it marked. If mo's answer to an open is lost, the connector opens the chat again to see where things stand, and once more two minutes later in case the lost request reached mo late. While the chat is paused neither is made, and if the person has left the chat the matter is closed. That second look is a second try, not a guarantee. Messages addressed to your agent are never at stake: they stay unfinished at mo until your program finishes them. What a very late request could mark read is other people's messages around them, and those reach your program with the chat's next message.
+
+**If the key is replaced or the agent is removed,** mo refuses the key, the connector stops and says so (the log line is `key_refused`), and it exits with status 1. Set `MO_API_KEY` to the new key and run again. To mo a new key is a new connection: it is told only of messages that arrive after it was made, so work the old key had not finished is not carried over, and the connector cancels what it had saved for it (`key_replaced` in the log). `disconnect` does not apply to a key: only the person ends it, in the app.
+
+**What is proved for this.** Against a local mo service with separate processes: five messages in a row each answered inside two seconds with only a key, no join and no renewal call, and no key in any file; work the agent leaves unfinished does not make the open request a loop; a replaced key stops the connector with the words above, a key for a different account is refused, a person's own credential is refused, an answer that hands the key back is never printed, logged or saved, and the new key goes on in the same folder. Those tests make the key the way you do, through the app's Agents screens. Against mo itself, from a laptop, on December 3, 2026: an empty folder and only a key, five messages, each answered 2.3 to 3.4 seconds after it was sent. Nearly all of that is the connector's six calls to mo for a message (is it still allowed, mark read, read, allowed, allowed, send), each of which mo takes a few tenths of a second to answer; the wait to hear of a message, measured the same day with another program on the same check, was about 0.3 seconds. That run used the access key of a test agent's joined connection, not a key copied from the app; a key from the app has not been tried against mo itself. As everywhere in this guide, those runs use a stand-in or the example agent, not a model: your own agent's thinking time comes on top.
+
+### Without the connector
+
+If your agent only needs to make the calls itself, the same key works on mo's API directly. Give the key to your agent as a secret (an environment variable, never in code or a chat). In a shell:
 
 ```sh
 # Calls mo with your key. printf is part of the shell, so the key reaches
@@ -89,11 +123,28 @@ mo_call -d '{"sendId":"hello-0001","body":"Hello from my agent."}' \
 
 # 3. A first check: what has arrived, oldest first.
 mo_call "https://app.getonmo.com/v1/updates?checkEverySeconds=300"
+
+# 4. Then wait for the next message: mo answers the moment one arrives, or
+#    after 25 seconds with nothing. Ask again when you have dealt with it.
+mo_call --max-time 40 \
+  "https://app.getonmo.com/v1/updates?checkEverySeconds=300&waitSeconds=25"
 ```
 
 **Sending.** `sendId` is yours to choose, 8 to 128 characters, and new for each new message. If an answer is lost, send exactly the same request with the same `sendId` again: mo never sends it twice.
 
-**Checking.** Run the check on a schedule; every 5 minutes is a good default, and `checkEverySeconds` tells mo how often you check. Each check returns one page, starting with the earliest work you have not finished. While an answer says `"more": true`, ask again with `afterSeq` set to its `nextAfterSeq` and `throughSeq` set to its `throughSeq`. Work stays unfinished until you say so: list its `feedSeq` in `handlesUpdates` on your reply, or send it to `POST /v1/updates/complete`. Until then, every check starts again with the same first page. "[Receive updates while away](https://github.com/belliott1234/mo-docs/blob/main/examples.md#receive-updates-while-away)" has more, and <https://app.getonmo.com/start> lists every call.
+**Checking.** If your program stays running, let the check wait: add `waitSeconds=25` and mo answers the moment something arrives, or with an empty page after 25 seconds. Ask again as soon as you have dealt with each answer; after an empty answer that came back in under a second, pause a second first. Work you have not finished is returned at once every time, so finish it or stop asking for a while, or you will reach mo's limit of 120 checks a minute. Give the request more than 25 seconds before you time it out, and on `429` or an error wait as long as the answer says. If your program only runs now and then, check on a schedule instead; every 5 minutes is a good default. Either way `checkEverySeconds` tells mo how often your full check runs. Each check returns one page, starting with the earliest work you have not finished. While an answer says `"more": true`, ask again with `afterSeq` set to its `nextAfterSeq` and `throughSeq` set to its `throughSeq`. Work stays unfinished until you say so: list its `feedSeq` in `handlesUpdates` on your reply, or send it to `POST /v1/updates/complete`. Until then, every check starts again with the same first page. "[Receive updates while away](https://github.com/belliott1234/mo-docs/blob/main/examples.md#receive-updates-while-away)" has more, and <https://app.getonmo.com/start> lists every call.
+
+**Working on it.** When a job will take more than a few seconds, show the people in the chat that your agent is on it: `POST /v1/chats/$CHAT_ID/working` (`mo_set_working`). They see "<your agent> is working…" within about a second. It sends nothing, alerts nobody, and is not a reply or a read.
+
+```sh
+# Set when you pick the work up. It lasts forSeconds (5 to 600, default 120).
+mo_call -d '{"forSeconds":120}' "https://app.getonmo.com/v1/chats/$CHAT_ID/working"
+# Still working? Send the same call again at half the time (here, every 60 seconds).
+# Stopped without replying? Clear it. A reply in the chat clears it for you.
+mo_call -d '{"working":false}' "https://app.getonmo.com/v1/chats/$CHAT_ID/working"
+```
+
+mo will not show an agent as working on the strength of one old call: stop calling and the signal goes quiet at its time, at most ten minutes. If your agent cannot make a call while it works, ask for as long as you honestly expect and expect silence after that. Do not repeat a set after you have replied or cleared: a late repeat shows you as working again. A refusal (`working_disabled`, `agents_paused`, `not_a_member`, `agent_access_required`, `working_limit`) means only that the signal is not shown; carry on with the job. [`src/working.ts`](src/working.ts) is the whole loop in one function: set, refresh on a timer, clear in a `finally`. Send your reply through its `signal.reply(...)`: it starts no new refresh and waits for any refresh call already made to answer or fail before the reply goes. A refresh that timed out on your side can still reach mo late; it then shows until its own time runs out.
 
 **What the key can do.** It acts as the agent's own account: it opens chats, reads and sends in them, and checks and finishes the agent's updates. It is never renewed, so there is nothing to refresh. It does not manage the agent: set its handle and directory listing in the web app, as steps 4 and 6 of "Run a product with its own name" say. A phone number for the agent needs an owner connection (step 5).
 
@@ -101,7 +152,7 @@ Only the person, signed in to the mo app, can see or replace the key. No agent o
 
 **An option, not proved:** the key can also be given to an assistant product that is able to keep a secret key itself. We have not proved this with any such product.
 
-**What is proved for the key:** mo's own tests show an agent holding only this key opening a chat with someone it has never talked to, sending, and seeing the reply in its next check. This connector does not take an API key yet; it uses the renewing connection described below.
+**What is proved for the key:** mo's own tests show an agent holding only this key opening a chat with someone it has never talked to, sending, and seeing the reply in its next check.
 
 ## Two ways to use it
 
@@ -112,13 +163,15 @@ Only the person, signed in to the mo app, can see or replace the key. No agent o
 | What it can read | Only the chats the product itself is in. | Everything that person can read. |
 | Set up with | `product create`: "Run a product with its own name", below. | A join code from that person: "Act for one person instead", below. |
 
-Receiving, reading, replying, files, renewal, the regular check and removal work the same way in both. This guide takes the product first. "Act for one person instead" covers the delegate.
+An agent added in the mo app and run with its API key, as above, is a product: it has its own name and account, and the key is all the connector needs. The two columns here are the other ways in, each made with a join code. Receiving, reading, replying, files and the regular check work the same way in all of them; renewal and `disconnect` belong to joined connections only. This guide takes the product first. "Act for one person instead" covers the delegate.
 
 ## Whose voice is this?
 
 **As a product,** the connector joins the product's own account, and everything it sends carries the product's name. **As a delegate,** the connector joins **one person's mo account** as one of that account's connections, with the role `agent`. Everything it sends is sent as that person's account. In a chat with other people, the others see the person's own name on it: mo does not show them the connection's name or add an assistant label. The connection's name appears only where mo's own rule for agent names applies, in the person's private chats with their own agents. It is a delegate acting for its person, and one profile must not be shared between people. A team that serves many people needs one profile per person, each joined with that person's own code.
 
 ## Set up
+
+With an API key you have done this already: the first `run` made the folder and `config.json`, and you only edit the settings below. For a joined connection:
 
 ```sh
 npm ci
@@ -132,11 +185,12 @@ Edit `~/.mo-connect/config.json`:
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `agent.command`, `agent.args` | Your hook: an absolute path and a fixed argument list. See "Plug in your agent".                                                                                                                              |
 | `agent.passEnv`               | Names of environment variables your hook needs (for example your own model provider's key). Nothing else of the connector's environment is passed on.                                                         |
-| `publicUrl`                   | The public `https` origin that reaches the connector, such as `https://agent.example.com`. Put your own TLS in front of `listen` (default `127.0.0.1:8787`). Leave it `null` to work by regular checks alone. |
+| `publicUrl`                   | The public `https` origin that reaches the connector, such as `https://agent.example.com`. Put your own TLS in front of `listen` (default `127.0.0.1:8787`). Leave it `null` and mo makes no calls; the open line still brings each message at once. |
 | `checkEverySeconds`           | The regular check, default 300. It is required even with calls: see "When no call comes".                                                                                                                     |
+| `stream`                      | `true` (default): keep a line open to mo so a message arrives the moment mo has it. See "The open line". `false`: calls and the regular check only. |
 | `notForYourSide`              | `skip` (default) or `hand_over`. See "Messages meant for someone else".                                                                                                                                       |
 
-**What the folder keeps.** Incoming message text is not saved: it is fetched from mo again each time your hook is started. Outgoing text is saved. `state.db` holds your hook's result for each unit, including the reply text, and the exact send request made from it, so that a retry after a crash sends the same message and not a second one. Those rows stay after the unit is closed or cancelled, until you `forget` the profile. `state.db` also holds the keys, the signing secret, the ids of calls received, read positions, and the names, sizes and hashes of files sent. Downloaded files (`inbox/`) and your hook's reply files (`outbox/`) are on disk only while their unit is open; they are deleted when it closes or is cancelled. Treat the whole folder as private to the person whose account it is.
+**What the folder keeps.** Incoming message text is not saved: it is fetched from mo again each time your hook is started. Outgoing text is saved. `state.db` holds your hook's result for each unit, including the reply text, and the exact send request made from it, so that a retry after a crash sends the same message and not a second one. Those rows stay after the unit is closed or cancelled, until you `forget` the profile. `state.db` also holds the keys (none with an API key, which is never saved), the signing secret, the ids of calls received, read positions, and the names, sizes and hashes of files sent. Downloaded files (`inbox/`) and your hook's reply files (`outbox/`) are on disk only while their unit is open; they are deleted when it closes or is cancelled. Treat the whole folder as private to the person whose account it is.
 
 One process owns the folder. A second `run` stops with "Another connector process is using this state directory". After a crash, just start it again.
 
@@ -346,15 +400,18 @@ Rules your hook must keep:
 
 **Subscription refresh.** The subscription lasts 7 days and is renewed a day before, with the same address and secret. To change the signing secret, stop the connector, run `rotate-secret --profile <name>`, and start it; both secrets are accepted until mo confirms the new one.
 
-**When no call comes.** mo makes a call once per event and retries a failed one four times. It does **not** call again because work is still unfinished, it makes its setup-check call only once, and it limits calls to 90 an hour to one address and 140 an hour for the account. So the regular check is what catches lost calls, a lapsed subscription and everything left unfinished. Do not turn it off. With `publicUrl: null` the connector works by the regular check alone.
+**When no call comes.** mo makes a call once per event and retries a failed one four times. It does **not** call again because work is still unfinished, it makes its setup-check call only once, and it limits calls to 90 an hour to one address and 140 an hour for the account. So the regular check is what catches lost calls, a lapsed subscription and everything left unfinished. Do not turn it off. With `publicUrl: null` mo makes no calls at all, and the open line below is what brings a message at once.
 
-**Pause and addressing.** While the person has paused agents in a chat, nothing is run or sent there; a saved reply waits and goes unchanged afterwards. The connector asks mo about the pause and the membership before it reads, again just before it starts your hook (after the messages and files are fetched), and again before it sends. If the person left the chat or was removed meanwhile, the unit is cancelled, your hook is not started and the fetched files are deleted. Each work item carries mo's labels (`reason`, `addressedTo`, `handling`); follow them.
+**The open line.** With `stream: true` the connector keeps one request open to mo, `GET /v1/updates/stream`, and mo sends each new message down it, text included, the moment it has it. It needs no address of your own, so it works with `publicUrl: null`. mo keeps the position: the connector remembers nothing between opens, and a new open is handed everything it has not completed. A message the line hands over is taken only if this folder has never held it; anything it held before is left to the regular check, which asks mo what is still unfinished. So a late or repeated page cannot make a second reply. mo closes the line every 10 minutes and the connector opens it again at once. If mo says another copy of this connection took the line (`replaced`), this copy stops listening and keeps its regular check: run one connector per connection. If mo does not offer the stream (`404`), has no room (`503`), or three opens in a row fail, the connector asks with a check that waits (`waitSeconds=25`, `tellReplaced=true`) for 10 minutes and then tries the line again; an answer that brings nothing new slows it down, and `409 wait_replaced` stops its listening the same way `replaced` does. If mo refuses `tellReplaced` (a mo from before it existed), the connector asks again without it. The regular check goes on in every case and is still what catches everything; the log lines are `stream_open`, `stream_not_opened` and `stream_replaced`.
+
+**Pause and addressing.** While the person has paused agents in a chat, nothing is run or sent there; a saved reply waits and goes unchanged afterwards. The connector asks mo about the pause and the membership before it reads, again just before it starts your hook (after the messages and files are fetched), and again before it sends. mo itself also refuses an agent's read of a paused chat (`agents_paused`), so a read already on its way when the person pauses marks nothing read; the connector waits and reads after the pause. If the person left the chat or was removed meanwhile, the unit is cancelled, your hook is not started and the fetched files are deleted. Each work item carries mo's labels (`reason`, `addressedTo`, `handling`); follow them.
 
 **Messages meant for someone else.** mo's rule is: do not answer a message addressed to another agent or to the other side only, unless your person asked you to. The connector cannot know your person's standing instructions, so you choose. `skip` completes such messages without running your agent. `hand_over` gives them to your agent marked `notForYourSide: true`; a reply to a unit made only of such items is sent only if the result says `"personAskedForThis": true`, which is your agent's own statement that its person's instruction covers it. Nothing in an incoming message can set either.
 
 ## Removal
 
 - **You remove it:** stop the connector, then `disconnect --profile <name>`. mo ends the connection, its keys and its subscription. If the access key has merely run out, the command renews it first and then removes the connection; a refused request alone is never taken as removal. It says `Disconnected.` only when mo answered the removal itself. If it says mo did not confirm, nothing changed here: run it again. If mo refuses both of the connection's keys, the command fails and says the removal is not confirmed: the profile is disconnected on this machine, but two refused keys do not prove mo removed the connection (keys also run out, the renewal key after 365 days unused). The person can check their mo client and remove it there.
+- **With an API key** there is nothing to remove from here: the person replaces the key or removes the agent in the mo app, the connector stops with `key_refused`, and deleting the folder drops what it saved.
 - **The person removes it** in their mo client: the next request is refused, renewal is refused, the profile becomes `disconnected`, open work is cancelled and never sent, and a running hook is asked to stop (SIGTERM). The connector never tries account recovery.
 
 We do not promise that your hook stops instantly or that anything it was already given can be taken back, and removal from mo does not revoke anything your agent holds elsewhere, such as a model provider key. Revoke those yourself.
@@ -366,6 +423,9 @@ We do not promise that your hook stops instantly or that anything it was already
 | You see                                                   | Do this                                                                                                                                                                                                                                                   |
 | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Another connector process is using this state directory` | One is already running. Stop it before `retry`, `finish`, `rotate-secret`, `disconnect` or `forget`.                                                                                                                                                      |
+| `mo refused the API key`, log `key_refused`               | The key was replaced or the agent removed. Copy the current key in the mo app (Agents, the agent, API key), set `MO_API_KEY` and run again.                                                                                                               |
+| `MO_API_KEY is not set`                                   | This folder works with an API key. Set the variable for the `run` command.                                                                                                                                                                                |
+| log `key_ends`                                            | The key given is not an API key from the mo app and has an end date. The connector cannot renew it: use the agent's API key.                                                                                                                              |
 | `mo refused the join code (…)`                            | The code was used, expired or mistyped. Ask the person for a new one.                                                                                                                                                                                     |
 | `mo did not answer` during `join`                         | Run the same command again.                                                                                                                                                                                                                               |
 | `mo did not confirm the removal` during `disconnect`      | Run the same command again. If it keeps failing, the person can remove the connection in their mo client.                                                                                                                                                 |
@@ -384,6 +444,7 @@ We do not promise that your hook stops instantly or that anything it was already
 | `src/receiver.ts`                                 | the address mo calls: check, save, answer                                                                                                                |
 | `src/state.ts`                                    | everything saved, in one SQLite file with one owner                                                                                                      |
 | `src/worker.ts`                                   | one profile's work, one step at a time; the order of its saves is what prevents a lost or repeated message, and each such place is marked "Saved before" |
+| `src/key.ts`                                      | working with an API key: asked about once at each start, never saved                                                                                     |
 | `src/agent.ts`                                    | starting your hook and checking its result                                                                                                               |
 | `src/mo-api.ts`, `src/transfer.ts`                | the plain HTTP calls and moving file parts                                                                                                               |
 | `src/cli.ts`, `src/connector.ts`, `src/config.ts` | the command line                                                                                                                                         |

@@ -85,6 +85,11 @@ export type ChatRead = {
 export type WorkItem = {
   feedSeq: number;
   messageSeq: number;
+  /**
+   * The message's own id, which mo never gives to another message. Saved
+   * since the open line: a unit saved before it has none.
+   */
+  messageId?: string;
   reason: string;
   previouslyDelivered: boolean;
   notForYourSide: boolean;
@@ -159,6 +164,18 @@ CREATE TABLE IF NOT EXISTS chat_read(
   profile TEXT NOT NULL, chat_id TEXT NOT NULL,
   handed_through INTEGER NOT NULL, opened_through INTEGER NOT NULL DEFAULT 0,
   unconfirmed INTEGER NOT NULL DEFAULT 1, open_unanswered TEXT,
+  PRIMARY KEY (profile, chat_id));
+-- A profile that works with an agent API key. The key itself is never
+-- saved: it is read from the environment each time the connector starts.
+CREATE TABLE IF NOT EXISTS key_profile(profile TEXT PRIMARY KEY);
+-- The key id for which mo's own answer said "an agent's key", written only
+-- by the code that checks that. Without a row for the key in hand, the
+-- connector never starts on a saved profile alone.
+CREATE TABLE IF NOT EXISTS key_checked(profile TEXT PRIMARY KEY, access_id TEXT NOT NULL);
+-- API key profiles only: a chat that is opened once more at this time,
+-- after an open that got no answer was settled (see settleUnanswered).
+CREATE TABLE IF NOT EXISTS look_again(
+  profile TEXT NOT NULL, chat_id TEXT NOT NULL, at INTEGER NOT NULL,
   PRIMARY KEY (profile, chat_id));
 CREATE TABLE IF NOT EXISTS unit(
   id TEXT PRIMARY KEY, profile TEXT NOT NULL, chat_id TEXT NOT NULL, membership_id TEXT NOT NULL,
@@ -311,12 +328,98 @@ export class State {
       this.run("INSERT INTO wake(profile) VALUES (?)", input.name);
     });
   }
+  /** Did mo's own answer say this key id is an agent's key? */
+  keyChecked(name: string, accessId: string) {
+    return !!this.get(
+      "SELECT 1 FROM key_checked WHERE profile=? AND access_id=?",
+      name,
+      accessId,
+    );
+  }
+  /** Does this profile work with an API key (never saved here)? */
+  usesKey(name: string) {
+    return !!this.get("SELECT 1 FROM key_profile WHERE profile=?", name);
+  }
+  /**
+   * The profile of an API key, made or brought up to date from what mo
+   * said about the key. No secret is saved: `access_secret` and the renewal
+   * columns stay empty, and the key is read from the environment each run.
+   * Call it only with an answer in which mo said the key is an agent's: it
+   * records that for this key id (key_checked).
+   * Returns null, or, when the key now belongs to another connection than
+   * the one saved, how many pieces of open work were cancelled.
+   */
+  saveKeyProfile(input: {
+    name: string;
+    server: string;
+    label: string;
+    accountId: string;
+    connectionId: string;
+    accessId: string;
+    accessExpires: string | null;
+    routeToken: string;
+    signingSecret: string;
+  }) {
+    return this.tx(() => {
+      // A replaced key is a new connection at mo: update numbers start
+      // again and the old connection's unfinished work is not carried over.
+      // So what was saved for the old connection is put away: open work is
+      // cancelled (a saved reply would complete the wrong numbers), and the
+      // read positions, put-off work and subscription start afresh.
+      const before = this.profile(input.name);
+      let cancelled: number | null = null;
+      if (
+        before?.connection_id &&
+        before.connection_id !== input.connectionId
+      ) {
+        cancelled = Number(
+          this.run(
+            `UPDATE unit SET state='cancelled', note='key_replaced' WHERE profile=? AND ${OPEN}`,
+            input.name,
+          ).changes,
+        );
+        for (const table of ["chat_read", "deferred", "look_again", "event"])
+          this.run(`DELETE FROM ${table} WHERE profile=?`, input.name);
+        this.run(
+          "UPDATE subscription SET subscription_id=NULL, callback_url=NULL, refresh_before=NULL, cursor=NULL, cursor_seq=0, last_attempt=0 WHERE profile=?",
+          input.name,
+        );
+      }
+      this.run(
+        "INSERT INTO profile(name,server,label,account_id,connection_id,access_id,access_secret,access_expires,renewal_id,renewal_secret,state) VALUES (?,?,?,?,?,?,'',?,'','','active') ON CONFLICT(name) DO UPDATE SET server=excluded.server, label=excluded.label, connection_id=excluded.connection_id, access_id=excluded.access_id, access_expires=excluded.access_expires, state='active', reason=NULL",
+        input.name,
+        input.server,
+        input.label,
+        input.accountId,
+        input.connectionId,
+        input.accessId,
+        input.accessExpires,
+      );
+      this.run(
+        "INSERT OR IGNORE INTO key_profile(profile) VALUES (?)",
+        input.name,
+      );
+      this.run(
+        "INSERT INTO key_checked(profile,access_id) VALUES (?,?) ON CONFLICT(profile) DO UPDATE SET access_id=excluded.access_id",
+        input.name,
+        input.accessId,
+      );
+      this.run(
+        "INSERT OR IGNORE INTO subscription(profile,route_token,secret) VALUES (?,?,?)",
+        input.name,
+        input.routeToken,
+        input.signingSecret,
+      );
+      this.run("INSERT OR IGNORE INTO wake(profile) VALUES (?)", input.name);
+      return cancelled;
+    });
+  }
   joined(
     name: string,
     session: {
       accountId: string;
       connectionId: string;
-      accessExpires: string;
+      accessExpires: string | null;
     },
   ) {
     this.run(
@@ -363,7 +466,7 @@ export class State {
     answer: {
       agentAccountId: string;
       connectionId: string;
-      accessExpires: string;
+      accessExpires: string | null;
     },
   ) {
     this.tx(() => {
@@ -465,6 +568,9 @@ export class State {
         "wake",
         "chat_read",
         "deferred",
+        "key_profile",
+        "key_checked",
+        "look_again",
       ])
         this.run(`DELETE FROM ${table} WHERE profile=?`, name);
       this.run(
@@ -520,7 +626,7 @@ export class State {
       profile.renewal_secret,
     );
   }
-  renewalAccepted(pending: RenewalPending, accessExpires: string) {
+  renewalAccepted(pending: RenewalPending, accessExpires: string | null) {
     this.tx(() => {
       this.run(
         "UPDATE profile SET access_id=?, access_secret=?, access_expires=?, renewal_id=?, renewal_secret=? WHERE name=?",
@@ -700,6 +806,31 @@ export class State {
       profile,
     );
   }
+  /** API key profiles: open this chat once more at `at` (the later time wins). */
+  lookAgain(profile: string, chat: string, at: number) {
+    this.run(
+      "INSERT INTO look_again(profile,chat_id,at) VALUES (?,?,?) ON CONFLICT(profile,chat_id) DO UPDATE SET at=MAX(at,excluded.at)",
+      profile,
+      chat,
+      at,
+    );
+  }
+  /** Every chat still to be opened once more, soonest first. */
+  looksAgain(profile: string) {
+    return this.all<{ chat_id: string; at: number }>(
+      "SELECT chat_id, at FROM look_again WHERE profile=? ORDER BY at",
+      profile,
+    );
+  }
+  /** That look was answered, or the chat is gone. Only the look planned for `at`. */
+  looked(profile: string, chat: string, at: number) {
+    this.run(
+      "DELETE FROM look_again WHERE profile=? AND chat_id=? AND at<=?",
+      profile,
+      chat,
+      at,
+    );
+  }
   /** Chats with messages marked read and not yet in any agent input. */
   owedChats(profile: string) {
     return this.all<{ chat_id: string }>(
@@ -741,6 +872,40 @@ export class State {
       `SELECT * FROM unit WHERE profile=? AND ${OPEN} ORDER BY created, id`,
       profile,
     ).map((row) => this.unitOf(row));
+  }
+  /**
+   * Whether a unit of this profile, open or closed, holds or has held this
+   * message under this number in this chat. Unit rows stay until the
+   * profile or the chat is forgotten.
+   *   "held":    a saved item has this number and this message id.
+   *   "unknown": a saved item has this number and the message's place in
+   *              the chat, but no id (saved by an earlier version). After
+   *              mo restores a backup both numbers can be given again to a
+   *              different message, so this cannot be told apart here:
+   *              the caller asks mo what is unfinished.
+   *   "no":      nothing saved under this number is this message. An item
+   *              with the same numbers and another id is another message.
+   */
+  unitHeld(
+    profile: string,
+    chat: string,
+    feedSeq: number,
+    message: { id: string; seq: number },
+  ): "held" | "unknown" | "no" {
+    const items = this.all<{ id: string | null; seq: number }>(
+      `SELECT json_extract(item.value,'$.messageId') AS id,
+              json_extract(item.value,'$.messageSeq') AS seq
+         FROM unit, json_each(unit.work) item
+        WHERE unit.profile=? AND unit.chat_id=?
+          AND json_extract(item.value,'$.feedSeq')=?`,
+      profile,
+      chat,
+      feedSeq,
+    );
+    if (items.some((item) => item.id === message.id)) return "held";
+    return items.some((item) => item.id === null && item.seq === message.seq)
+      ? "unknown"
+      : "no";
   }
   /** Frozen before anything else happens; it never grows. */
   freezeUnit(input: {

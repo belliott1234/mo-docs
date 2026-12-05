@@ -4,10 +4,13 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { CONFIG_TEMPLATE, loadConfig } from "./config.js";
 import { logLine, startConnector, statusOf } from "./connector.js";
 import { joinProfile, Stop, whsec } from "./join.js";
+import { DEFAULT_SERVER, useKey } from "./key.js";
+import { MoApiError, MoUnreachable } from "./mo-api.js";
 import { openFolder, productCommand } from "./product.js";
 import { State, StateInUse, WrongFolder } from "./state.js";
 import { Worker, timings } from "./worker.js";
@@ -17,7 +20,10 @@ const USAGE = `mo developer connect: a reference connector
   init                               make the private folder and config.json
   join --profile NAME --server URL   join an account with a join code (read
        [--label TEXT]                from standard input, never an argument)
-  run                                receive calls and run your agent
+  run                                receive messages and run your agent.
+       [--server URL]                With MO_API_KEY set to your agent's API
+                                     key, this is the only command you need:
+                                     no init, no join (see README)
   status                             profiles, waiting work, parked units
   retry UNIT                         give a parked unit fresh attempts
   finish UNIT                        complete a parked unit's work, no reply
@@ -156,17 +162,93 @@ async function main() {
         { line: secretLine, print: (text) => console.log(text) },
       );
     case "run": {
+      // An agent API key, from the environment only. It is taken out of
+      // this process's environment at once, so nothing started from here
+      // (your agent's hook included) inherits it.
+      const apiKey = process.env.MO_API_KEY;
+      delete process.env.MO_API_KEY;
+      if (apiKey !== undefined) {
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        const path = join(directory, "config.json");
+        if (!existsSync(path)) {
+          // A first run needs no settings: the example agent answers until
+          // you name your own program here.
+          writeFileSync(
+            path,
+            `${JSON.stringify(
+              {
+                ...CONFIG_TEMPLATE,
+                // mo makes no calls to a connector with no public address,
+                // so any free port will do.
+                listen: { ...CONFIG_TEMPLATE.listen, port: 0 },
+                agent: {
+                  ...CONFIG_TEMPLATE.agent,
+                  command: process.execPath,
+                  args: [
+                    fileURLToPath(
+                      new URL(
+                        "../example-agent/echo-agent.mjs",
+                        import.meta.url,
+                      ),
+                    ),
+                  ],
+                },
+              },
+              null,
+              2,
+            )}\n`,
+            { mode: 0o600 },
+          );
+          console.log(
+            `Made ${path}. Until you set agent.command in it to your own program, the example agent answers.`,
+          );
+        }
+      }
       let connector;
       try {
-        connector = await startConnector(directory);
+        connector = await startConnector(
+          directory,
+          logLine,
+          apiKey === undefined
+            ? undefined
+            : (state) =>
+                useKey(
+                  state,
+                  {
+                    key: apiKey,
+                    server:
+                      flags.server || process.env.MO_SERVER || DEFAULT_SERVER,
+                  },
+                  logLine,
+                ),
+        );
       } catch (error) {
+        // Words made here only (a Stop, the folder, the settings). An error
+        // that carries an answer's own words is not repeated.
         return stop(
-          error instanceof Error ? error.message : "Could not start.",
+          error instanceof Error &&
+            !(error instanceof MoApiError) &&
+            !(error instanceof MoUnreachable)
+            ? error.message
+            : "Could not start.",
+        );
+      }
+      if (connector.keyMissing.length) {
+        await connector.close();
+        return stop(
+          "This folder works with an agent API key, and MO_API_KEY is not set. Set it to the key from the mo app (Agents, your agent, API key) and run again.",
         );
       }
       const end = () => void connector.close().then(() => process.exit(0));
       process.once("SIGINT", end);
       process.once("SIGTERM", end);
+      void connector.idle.then(async () => {
+        if (!connector.keyRefused()) return;
+        await connector.close();
+        stop(
+          "mo refused the API key, so the connector stopped. The key was replaced, or the agent was removed. Copy the current key in the mo app (Agents, your agent, API key), set MO_API_KEY to it and run again.",
+        );
+      });
       return;
     }
     case "status": {
@@ -218,6 +300,12 @@ async function main() {
       const profile = state.profile(name);
       if (!profile || profile.state !== "active")
         stop("No active profile has that name.");
+      if (state.usesKey(name)) {
+        state.close();
+        stop(
+          "This profile works with an API key, which only the person can end: in the mo app, open Agents, the agent, then Generate new key or Remove. To drop what is saved here, stop the connector and delete this folder.",
+        );
+      }
       let config = CONFIG_TEMPLATE;
       try {
         config = loadConfig(directory);

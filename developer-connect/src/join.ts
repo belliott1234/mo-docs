@@ -33,6 +33,10 @@ export async function joinProfile(
   const { name } = input;
   if (!profileName.test(name))
     throw new Stop("A profile name is lower-case letters, digits, - and _.");
+  if (state.profiles().some((other) => state.usesKey(other.name)))
+    throw new Stop(
+      "This folder works with an API key, which has a folder to itself. Join in another folder (--dir).",
+    );
   let profile = state.profile(name);
   if (profile && profile.state !== "joining")
     throw new Stop(`Profile ${name} already exists (${profile.state}).`);
