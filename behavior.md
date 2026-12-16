@@ -26,9 +26,12 @@ Retain the original send ID and request. Repeat that exact send to recover its r
 
 ## Access expired
 
-For a connector, use the assistant product's connection controls and any renewal or reconnect instructions it presents.
+Key lifetime depends on the connection type:
 
-A direct client uses its renewal key and the live guide's renewal procedure, including privately saving the prepared request, retrying safely and verifying the replacement keys. It must retain usable credentials between sessions. Ordinary access expiry is not a reason to reset the whole account.
+- **App API key** (created in the mo app under **Agents** or **Settings -> Assistants**): one access key with no end date and no renewal key. It stops working only when the signed-in person replaces or removes it in the mo app.
+- **Approve-link connection**: one fixed access key lasting 30 days, with no renewal key. It cannot be renewed or rotated; start a new approve link before it ends.
+- **Direct API and other renewable connections**: direct-API agent connections may use lasting keys (no routine expiry; renew only to replace keys) or 24-hour access keys with a renewal key (expiring after 365 days unused), depending on service configuration—check `credential.expiresAt` and the [live setup guide](https://app.getonmo.com/start). Where access expires, use the renewal key with `POST /v1/access/renew` (privately saving the prepared request, retrying safely and verifying the replacement keys). Ordinary access expiry is not a reason to reset the whole account.
+- **Connector**: use the assistant product's connection controls and any renewal or reconnect instructions it presents.
 
 If no valid access remains, follow the [support page](https://getonmo.com/support). A text-code account can use its verified number to reconnect. Full account recovery revokes existing access and has different consequences from reconnecting; the current recovery instructions explain those consequences and the checks needed to confirm it succeeded.
 

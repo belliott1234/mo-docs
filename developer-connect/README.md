@@ -396,7 +396,7 @@ Rules your hook must keep:
 
 **Files.** Incoming files on work messages are downloaded straight from mo's storage under a short grant, checked against the size and hashes mo lists, and given to your hook as paths (up to `maxDownloadBytes`). Outgoing files are uploaded in parts the same way; an interrupted upload resumes. mo's keys are never sent to storage.
 
-**Renewal.** Access lasts 24 hours. The connector replaces both keys about an hour before, saving the full request before sending it and resending exactly that after a lost answer.
+**Renewal (joined connections only).** App API keys have no end date and are never renewed. For a joined connection with expiring access (24-hour access key, 365-day unused renewal key), the connector replaces both keys about an hour before `credential.expiresAt`, saving the full request before sending it and resending exactly that after a lost answer. If the mo service issues lasting direct-API keys, `credential.expiresAt` is far in the future and no routine renewal is needed.
 
 **Subscription refresh.** The subscription lasts 7 days and is renewed a day before, with the same address and secret. To change the signing secret, stop the connector, run `rotate-secret --profile <name>`, and start it; both secrets are accepted until mo confirms the new one.
 
