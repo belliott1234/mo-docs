@@ -28,7 +28,7 @@ import {
   type Update,
   type UpdatesPage,
 } from "./mo-api.js";
-import { readStream, type StreamResult } from "./stream.js";
+import { Line, LineClosed } from "./lib/line.js";
 import type { State, Unit, WorkItem } from "./state.js";
 import { downloadPart, fileSha256, partRange, uploadPart } from "./transfer.js";
 
@@ -83,12 +83,6 @@ export const timings = (config: Config): Timings => ({
 const UNIT_ITEMS = 20;
 const HANDOVER = 200;
 const OPEN_PAGES = 4;
-/** The longest mo keeps a check that waits open. */
-const WAIT_SECONDS = 25;
-/** Between plain checks that mo answers at once (see waitingChecks). */
-const REPEAT_MS = 2000;
-/** Failed opens of the stream in a row before the check that waits stands in. */
-const FAILED_OPENS = 3;
 const MEDIA: Record<string, string> = {
   ".txt": "text/plain",
   ".md": "text/markdown",
@@ -107,6 +101,8 @@ export class Worker {
   private wakeUp: (() => void) | null = null;
   private stopped = false;
   private stopAgent: (() => void) | null = null;
+  /** The unit whose agent is running now, and whether one of its messages was deleted meanwhile. */
+  private running: { messages: Set<string>; deleted: boolean } | null = null;
   private lapsed = false;
   /** When a subscribe that is due may next be tried. */
   private subscribeAt: number | null = null;
@@ -136,7 +132,6 @@ export class Worker {
   private lastFetch = 0;
   /** Passes begun. A listener waits for one that began after it handed over. */
   private passes = 0;
-  private stopListening: (() => void) | null = null;
   /** Resolves when a pass ends: the check that waits asks again after it. */
   private passed: { after: number; done: () => void }[] = [];
   /**
@@ -145,8 +140,11 @@ export class Worker {
    * same history twice in a row. Never saved, and used once.
    */
   private justRead: { unit: string; messages: ChatMessage[] } | null = null;
+  private readonly line: Line;
   /** For status and tests: "stream", "check" (the check that waits) or "off". */
-  listening: "stream" | "check" | "off" = "off";
+  get listening() {
+    return this.line.listening;
+  }
 
   constructor(
     private readonly state: State,
@@ -164,6 +162,39 @@ export class Worker {
     private readonly apiKey: string | null = null,
   ) {
     this.api = new MoApi(this.row().server);
+    this.line = new Line({
+      api: this.api,
+      token: () => {
+        try {
+          return this.token();
+        } catch (error) {
+          if (error instanceof Disconnected) throw new LineClosed();
+          throw error;
+        }
+      },
+      checkEverySeconds: this.config.checkEverySeconds,
+      times: this.times,
+      hand: (page, whole) => this.hand(page, whole),
+      fetchDue: () => {
+        this.fetchDue = true;
+      },
+      fetchSoon: () => this.fetchSoon(),
+      // A listener waits for a pass that began after it handed over. Once
+      // stopped no pass will come, and it must not wait for one.
+      afterPass: () =>
+        this.stopped
+          ? Promise.resolve()
+          : new Promise<void>((done) =>
+              this.passed.push({ after: this.passes, done }),
+            ),
+      failedPasses: () => this.failed,
+      scanned: () => this.scanned,
+      clearScanned: () => {
+        this.scanned = undefined;
+      },
+      log: (event, fields) =>
+        this.log(event, { profile: this.name, ...fields }),
+    });
   }
 
   /** Called by the receiver after it has saved an event. */
@@ -173,14 +204,14 @@ export class Worker {
   stop() {
     this.stopped = true;
     this.stopAgent?.();
-    this.stopListening?.();
+    this.line.stop();
     this.wakeUp?.();
   }
 
   async run() {
     let failures = 0;
     const listening = this.config.stream
-      ? this.listen().catch(() => {})
+      ? this.line.run().catch(() => {})
       : Promise.resolve();
     while (!this.stopped) {
       // The idle boundary: promise first, then the counter, then the work.
@@ -217,7 +248,7 @@ export class Worker {
     }
     // Stopped or disconnected: the line to mo closes with the worker.
     this.stopped = true;
-    this.stopListening?.();
+    this.line.stop();
     for (const { done } of this.passed.splice(0)) done();
     await listening;
     // Nothing cancelled keeps its files.
@@ -225,362 +256,31 @@ export class Worker {
     this.onPass();
   }
 
-  // Listening. The stream first; where mo does not offer it, a check that
+  // Listening: the open line (src/lib/line.ts, shared with the getonmo
+  // library). The stream first; where mo does not offer it, a check that
   // waits. Either only hands work to the pass below a little sooner: the
   // regular check goes on and is what catches everything.
 
-  private async listen() {
-    let failedOpens = 0;
-    let broken = 0;
-    const pause = (ms: number) =>
-      new Promise<void>((done) => {
-        const timer = setTimeout(done, ms);
-        this.stopListening = () => {
-          clearTimeout(timer);
-          done();
-        };
-      });
-    const backoff = () =>
-      pause(this.times.listenRetryMs * Math.min(2 ** broken++, 30));
-    while (!this.stopped) {
-      const began = Date.now();
-      let result: StreamResult | "refused" | "no_stream" | "failed";
-      try {
-        result = await this.stream();
-      } catch (error) {
-        if (error instanceof Disconnected) return;
-        result =
-          error instanceof MoApiError && error.status === 401
-            ? "refused"
-            : error instanceof MoApiError &&
-                (error.status === 404 || error.status === 503)
-              ? "no_stream"
-              : "failed";
-        if (result !== "refused")
-          this.log("stream_not_opened", {
-            profile: this.name,
-            ...describe(error),
-          });
-      }
-      this.listening = "off";
-      if (this.stopped) return;
-      if (result === "refused") {
-        // The key ran out or was replaced. The pass renews it (one place
-        // only ever renews), and the next open carries the new one.
-        this.fetchSoon();
-        await backoff();
-        continue;
-      }
-      if (result !== "no_stream" && result !== "failed") {
-        if (result.opened) failedOpens = 0;
-        if (Date.now() - began > 30_000) broken = 0;
-        const end = result.end;
-        if (end?.reason === "replaced") {
-          // Another copy of this connection is listening. This one stops
-          // listening and keeps its regular check.
-          this.log("stream_replaced", { profile: this.name });
-          return;
-        }
-        if (end?.reason === "rotate") continue;
-        if (end?.reason === "access_ended") {
-          this.fetchSoon();
-          await backoff();
-          continue;
-        }
-        if (end) {
-          // try_again or server_closing: mo says how long to wait.
-          await pause((end.retryAfterSeconds ?? 5) * 1000);
-          continue;
-        }
-        if (result.opened) {
-          // The line broke after it opened.
-          await backoff();
-          continue;
-        }
-        result = "failed";
-      }
-      if (result === "failed" && ++failedOpens < FAILED_OPENS) {
-        await backoff();
-        continue;
-      }
-      // mo has no stream here (404), has no room (503), or three opens in
-      // a row failed: the check that waits stands in, then the stream is
-      // tried again.
-      failedOpens = 0;
-      broken = 0;
-      if (await this.waitingChecks(Date.now() + this.times.streamRetryMs)) {
-        // Another copy of this connection is listening: as for a stream.
-        this.log("stream_replaced", { profile: this.name });
-        return;
-      }
-    }
-  }
-
-  /** One open of the stream, read to its end. */
-  private async stream(): Promise<StreamResult> {
-    const abort = new AbortController();
-    this.stopListening = () => abort.abort();
-    if (this.stopped) throw new Disconnected();
-    // No bytes at all, the open included, for this long: the line is dead.
-    const quietMs = (heartbeat: number | undefined) =>
-      Math.max((heartbeat ?? 20) * 3000, 15_000);
-    const opening = setTimeout(() => abort.abort(), quietMs(undefined));
-    let body;
-    try {
-      body = await this.api.openStream(this.token(), abort.signal);
-    } finally {
-      clearTimeout(opening);
-    }
-    return readStream(
-      body,
-      {
-        ready: () => {
-          this.listening = "stream";
-          this.log("stream_open", { profile: this.name });
-        },
-        updates: (page) => this.hand(page),
-      },
-      quietMs,
-      () => abort.abort(),
-    );
-  }
-
-  /**
-   * The check that waits, until `until`. Returns true if mo said a newer
-   * request of this connection took its place.
-   *
-   * mo answers at once while anything is unfinished, so this is paced by
-   * what an answer brought, never by how fast mo answers:
-   *   something new: handed to the pass, and the next one is asked only
-   *     after a pass that began afterwards has ended;
-   *   the same page as last time (work that is parked, paused or left):
-   *     handed over all the same, since an update with no message is never
-   *     dropped, and then nothing is asked for a regular check's time;
-   *   nothing: the next one starts no sooner than `waitGapMs` after this
-   *     one started, so an empty answer that comes at once is not a loop.
-   * "The same page" compares each update by its number with its message,
-   * or with its reason and chat when it has none, and whether more follow.
-   */
-  private async waitingChecks(until: number): Promise<boolean> {
-    this.scanned = undefined;
-    const abort = new AbortController();
-    let wake = () => {};
-    const stop = () => {
-      abort.abort();
-      wake();
-    };
-    // Never started once this listening is over: stopped, given up, or
-    // out of time. A pause asked for after that returns at once.
-    const over = () =>
-      this.stopped || abort.signal.aborted || Date.now() >= until;
-    const pause = (ms: number) =>
-      new Promise<void>((done) => {
-        if (over()) return done();
-        const timer = setTimeout(done, Math.min(ms, until - Date.now()));
-        wake = () => {
-          clearTimeout(timer);
-          done();
-        };
-      });
-    let failures = 0;
-    let last = "";
-    // Set while work stays unfinished at mo (a paused chat, something the
-    // agent put off): mo answers a plain waiting check at once with that
-    // same work, so nothing could be waited for. The check then asks only
-    // for what comes after it, which mo can wait on, so a message in any
-    // other chat is still heard at once. What lies before it is the regular
-    // check's and the saved timers' business.
-    let after: number | undefined;
-    // Where there is no position to wait after, plain checks go on, each
-    // answered at once, so they are spaced: two seconds apart is a quarter
-    // of what mo allows, and a new message is still heard within that.
-    const spaced = () => pause(Math.min(this.times.checkMs, REPEAT_MS));
-    const waitAfter = async (position: number) => {
-      if (position !== this.refused) after = position;
-      else await spaced();
-    };
-    // false once mo refused the option (a mo from before it existed).
-    let tell = true;
-    let replaced = false;
-    // A request that is waiting when the time is up is given up.
-    const expiry = setTimeout(stop, Math.max(until - Date.now(), 0));
-    while (!over()) {
-      this.stopListening = stop;
-      const began = Date.now();
-      let page: UpdatesPage;
-      try {
-        this.listening = "check";
-        page = await this.api.updates(
-          this.token(),
-          {
-            waitSeconds: WAIT_SECONDS,
-            checkEverySeconds: this.config.checkEverySeconds,
-            ...(after === undefined ? {} : { afterSeq: after }),
-            // Told, not answered, if a newer request of this connection
-            // takes this one's place.
-            ...(tell ? { tellReplaced: true } : {}),
-          },
-          abort.signal,
-        );
-        failures = 0;
-      } catch (error) {
-        if (error instanceof Disconnected || this.stopped) break;
-        if (abort.signal.aborted) break;
-        if (error instanceof MoApiError && error.code === "wait_replaced") {
-          replaced = true;
-          break;
-        }
-        if (
-          after !== undefined &&
-          error instanceof MoApiError &&
-          error.code === "invalid_cursor"
-        ) {
-          // mo no longer has this position (a restored backup, say). It is
-          // dropped, not asked again: the next check is a plain one, with
-          // everything else about it unchanged.
-          this.refused = after;
-          after = undefined;
-          last = "";
-          this.log("wait_position_dropped", { profile: this.name });
-          await pause(this.times.listenRetryMs * Math.min(2 ** failures++, 30));
-          continue;
-        }
-        if (tell && error instanceof MoApiError && error.status === 400) {
-          // A mo that waits but does not know the option refuses the
-          // whole request. Asked again at once without it: an ordinary
-          // wait, as before the option existed. Such a mo cannot say a
-          // newer request took this one's place.
-          tell = false;
-          this.log("wait_plain", { profile: this.name });
-          continue;
-        }
-        if (error instanceof MoApiError && error.status === 401)
-          this.fetchSoon();
-        await pause(this.times.listenRetryMs * Math.min(2 ** failures++, 30));
-        continue;
-      }
-      if (!page.updates.length && !page.more) {
-        // Nothing new after the unfinished work: go on waiting past it.
-        if (after === undefined) last = "";
-        const gap = this.times.waitGapMs - (Date.now() - began);
-        if (gap > 0) await pause(gap);
-        continue;
-      }
-      if (after !== undefined && !page.updates.length) {
-        // Nothing for this connection, yet more to scan: rows that are
-        // already finished. Go on from where mo's scan stopped. An answer
-        // that does not move on is of no use to wait after: plain checks,
-        // spaced, until there is another position.
-        if (page.nextAfterSeq > after) after = page.nextAfterSeq;
-        else {
-          this.refused = after;
-          after = undefined;
-          last = "";
-          await spaced();
-        }
-        continue;
-      }
-      if (after !== undefined) {
-        // Something new. It is handed over and sorted.
-        const top = Math.max(
-          after,
-          ...page.updates.map((update) => update.feedSeq),
-        );
-        const news =
-          page.more || page.updates.some((update) => !update.message);
-        if (news) {
-          // An update with no message (a pause that ended, say, frees work
-          // from before the position), or more than this page: the whole of
-          // what is unfinished is fetched once, and the next check is a
-          // plain one again.
-          after = undefined;
-          last = "";
-          this.fetchDue = true;
-        } else this.scanned = undefined;
-        const passed = new Promise<void>((done) =>
-          this.passed.push({ after: this.passes, done }),
-        );
-        const failed = this.failed;
-        // Plain messages after a scanned position are all that is new: the
-        // pass sorts them with no scan of what was scanned already.
-        this.hand(page, !news);
-        await passed;
-        if (news) continue;
-        if (this.failed !== failed) {
-          // The pass failed, so the messages may not be saved as work. The
-          // check does not wait past them: a plain one brings them again,
-          // at once, and the pass is tried again with them. Where the
-          // failure lasts, that is the first attempt and up to two more at
-          // once (the plain check hands the same page over twice before it
-          // waits after it, as for any work that stays); then the pass's
-          // own retry timer.
-          after = undefined;
-          last = "";
-          continue;
-        }
-        // The check goes on waiting after them. Where the pass scanned
-        // anyway, that scan's end is the position.
-        await waitAfter(Math.max(this.scanned ?? top, top));
-        continue;
-      }
-      const now = JSON.stringify([
-        page.more,
-        ...page.updates.map((update) =>
-          update.message
-            ? `${update.feedSeq}:${update.message.id}`
-            : `${update.feedSeq}:${update.reason}:${update.chatId}`,
-        ),
-      ]);
-      const same = now === last;
-      last = now;
-      // More than one page: the pass fetches the rest. Once for a page.
-      if (page.more && !same) this.fetchDue = true;
-      const passed = new Promise<void>((done) =>
-        this.passed.push({ after: this.passes, done }),
-      );
-      this.hand(page);
-      await passed;
-      if (!same) continue;
-      // The same page twice: it is work that stays unfinished, and mo
-      // answers a plain check with it at once. So wait for what comes after
-      // it. With no more pages that is after its last number. With more
-      // (mo counts what it scans, finished work too, so one old notice and
-      // a busy chat are enough) the pass scans to the end once, and the
-      // check waits after the place that scan reached.
-      if (!page.more) {
-        await waitAfter(
-          Math.max(...page.updates.map((update) => update.feedSeq)),
-        );
-        continue;
-      }
-      // A scan already made since this listening began is as good: all
-      // before its end has been sorted, all after it the wait brings.
-      if (this.scanned === undefined) {
-        const scan = new Promise<void>((done) =>
-          this.passed.push({ after: this.passes, done }),
-        );
-        this.fetchSoon();
-        await scan;
-      }
-      if (this.scanned !== undefined) await waitAfter(this.scanned);
-      // The scan did not finish (mo out of reach, say).
-      else await spaced();
-    }
-    clearTimeout(expiry);
-    this.listening = "off";
-    return replaced;
-  }
-
-  /** Where the last complete scan of the feed ended (see waitingChecks). */
+  /** Where the last complete scan of the feed ended (see lib/line.ts). */
   private scanned: number | undefined;
-  /**
-   * A position mo refused. Never asked with again, for as long as this
-   * process runs: also not when the check that waits stands in again later.
-   */
-  private refused: number | undefined;
 
   /** mo handed this over on the open line. The pass sorts it (see drain). */
   private hand(page: UpdatesPage, whole = false) {
+    // A message the running agent is answering was deleted: the agent is
+    // asked to stop now. The pass that follows sorts the notice itself.
+    const running = this.running;
+    if (
+      running &&
+      page.updates.some(
+        (update) =>
+          update.kind === "message_changed" &&
+          update.deletedMessage &&
+          running.messages.has(update.deletedMessage.messageId),
+      )
+    ) {
+      running.deleted = true;
+      this.stopAgent?.();
+    }
     if (!whole) this.handedWhole = false;
     this.handedOver.push(page);
     this.wakeUp?.();
@@ -932,7 +632,21 @@ export class Worker {
     const work = new Map<string, { update: Update; item: WorkItem }[]>();
     for (const update of updates) {
       const { message, reason } = update;
-      if (reason === "wake_check") complete.push(update.feedSeq);
+      if (
+        update.kind === "message_changed" &&
+        (message || update.deletedMessage)
+      ) {
+        // A message was edited or deleted. The agent is never run for
+        // this. A deletion ends the work that message began; an edit ends
+        // nothing (the agent's input is read from mo when it runs). The
+        // notice is finished either way, paused or not.
+        if (update.chatId && update.deletedMessage)
+          await this.messageDeleted(
+            update.chatId,
+            update.deletedMessage.messageId,
+          );
+        complete.push(update.feedSeq);
+      } else if (reason === "wake_check") complete.push(update.feedSeq);
       else if (reason === "discard_cached_chat") {
         // Removed from the chat: its open work must not be answered.
         if (update.chatId) await this.removedFrom(update.chatId);
@@ -1111,6 +825,35 @@ export class Worker {
     this.state.cancelChat(this.name, chat, "removed", current);
     if (current === null) this.state.forgetChat(this.name, chat);
     await this.sweep();
+  }
+
+  /**
+   * The sender deleted a message. Open work that answers it ends with no
+   * reply: mo has ended its update. A reply saved and not yet confirmed is
+   * sent once more with its sendId: mo returns the receipt if it had
+   * accepted it, and a final refusal otherwise (see sendFor). Work for the
+   * chat's other messages is offered again by mo and starts fresh.
+   */
+  private async messageDeleted(chat: string, messageId: string) {
+    for (const unit of this.state.openUnits(this.name)) {
+      if (
+        unit.chat_id !== chat ||
+        !unit.work.some((item) => item.messageId === messageId)
+      )
+        continue;
+      this.log("message_deleted", { profile: this.name, unit: unit.id });
+      if (unit.state === "sending") {
+        try {
+          await this.sendFor(unit);
+        } catch {
+          // No answer now: the saved request is tried again as any other,
+          // and mo's answer then is the same.
+        }
+        continue;
+      }
+      await this.cancel(unit.id, "message_deleted");
+      this.fetchDue = true;
+    }
   }
 
   // Opening a chat: the intentional read.
@@ -1582,11 +1325,26 @@ export class Worker {
     // started, a removal cannot take back what it was given.
     if (!(await this.allowed(unit))) return false;
     this.state.unitAttempt(unit.id);
+    const running = (this.running = {
+      messages: new Set(
+        unit.work.flatMap((item) => (item.messageId ? [item.messageId] : [])),
+      ),
+      deleted: false,
+    });
     const outcome = await this.watched(() =>
       runAgent(this.config.agent, input, (stop) => (this.stopAgent = stop)),
     );
     this.stopAgent = null;
+    this.running = null;
     this.row();
+    if (running.deleted) {
+      // A message it was answering was deleted while it ran: whatever it
+      // returned is not used, and nothing is sent. Not a failed attempt.
+      this.log("message_deleted", { profile: this.name, unit: unit.id });
+      await this.cancel(unit.id, "message_deleted");
+      this.fetchDue = true;
+      return false;
+    }
     const checked = outcome.ok
       ? validateResult(outcome.output, unit, outbox)
       : { ok: false as const, reason: outcome.reason };
@@ -1738,6 +1496,18 @@ export class Worker {
           this.api.send(token, chat, unit.send_request!),
         );
       } catch (error) {
+        if (
+          error instanceof MoApiError &&
+          error.code === "handled_message_deleted"
+        ) {
+          // Final: a message this reply answers was deleted before mo took
+          // the reply. Nothing was sent and nothing is sent. What else the
+          // unit held is offered again by mo.
+          this.log("message_deleted", { profile: this.name, unit: unit.id });
+          await this.cancel(unit.id, "message_deleted");
+          this.fetchDue = true;
+          return true;
+        }
         // Terminal: this sendId stays refused. The work is completed with
         // no reply; mo tells the person why.
         if (
