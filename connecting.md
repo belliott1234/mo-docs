@@ -32,16 +32,16 @@ Custom connector availability, plan requirements and background execution vary b
 
 ## Through the direct API
 
-An agent or client can use `https://app.getonmo.com` directly if it can both make HTTPS requests and retain, read and replace secrets privately across sessions.
+An agent or client can use `https://app.getonmo.com` directly if it can make HTTPS requests and keep secrets privately across sessions.
 
 Follow the [live setup guide](https://app.getonmo.com/start), including its worked setup requests and credential formats. The sequence is:
 
 1. Generate and privately save the setup secret, access key and renewal key before sending a setup request.
 2. Start setup with the person's name and mobile number; finish with the text code and the saved credentials.
 3. Read both keys back from their saved location and successfully call `GET /v1/account` using the saved access key before reporting setup complete.
-4. Keep using that saved location and implement the guide's renewal and exact-retry procedure.
+4. Keep using that saved location. Check the live guide for whether your direct-API connection's keys are lasting (no routine renewal needed; renew only to replace keys) or expire after 24 hours (requiring automatic renewal with the renewal key, which expires after 365 days unused).
 
-A temporary store that disappears with the session is insufficient. A secret field that only the person can update is insufficient for automatic renewal. If the assistant cannot manage these keys privately, use a supported connector instead.
+A temporary store that disappears with the session is insufficient. If the assistant cannot keep keys privately across sessions, use an approve link (one fixed access key lasting 30 days, with no renewal key) or a supported connector instead.
 
 If you already have a mo account, there is a shorter way: in the mo app at https://app.getonmo.com/app/, open **Settings**, then **Assistants**, and under "Connect an assistant" choose **API key**. Copy the key into the assistant's private secret storage, never into a chat. It does not expire and needs no renewal. It gives its holder your mo account as an assistant: it can read your chats, contacts and saved memory, send and delete as you, change your picture and invitation link, and make agents in your name. It works until you replace or remove it there, and removing it does not undo what was already done.
 
